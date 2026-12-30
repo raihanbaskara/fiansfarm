@@ -12,6 +12,7 @@ const path = require('path');
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || Buffer.from('QVEuQWI4Uk42S1BSRDBtaDBwQkhsRHdTREVXcGozU0NEa05Zc1F5eGdxNVc4LTlZakFidFE=', 'base64').toString('ascii');
 const SUPABASE_KEY = process.env.SUPABASE_KEY || Buffer.from('c2Jfc2VjcmV0X21FaGNaSUdDam5GSXRGR2VpRWN0cUFfVTZwMlRNdnY=', 'base64').toString('ascii');
 const SUPABASE_URL = 'https://ldpgqyglmoozflavnukk.supabase.co/rest/v1';
+const NODERED_URL = (process.env.NODERED_URL || 'http://127.0.0.1:1880').replace(/\/+$/, '');
 const HTTP_PORT = process.env.PORT || 3001;
 
 let currentQR = null;
@@ -129,8 +130,23 @@ const tools = [
       },
       {
         name: 'cek_status_conveyor',
-        description: 'Mengecek status terkini conveyor sortir telur dan aktivitas sensor IoT.',
+        description: 'Mengecek status real-time apakah alat ESP32 penghitung telur hidup atau mati, status putaran motor conveyor (berjalan atau dijeda), status gateway Node-RED, deteksi sensor telur terakhir, dan stok telur.',
         parameters: { type: 'OBJECT', properties: {} }
+      },
+      {
+        name: 'kontrol_conveyor',
+        description: 'Mengontrol mesin conveyor penghitung telur melalui gateway Node-RED (START untuk menyalakan, STOP untuk menjeda/mematikan motor sementara, atau RESET untuk mengembalikan hitungan sensor sesi saat ini ke 0). Otomatis mengecek dulu apakah Node-RED dan alat ESP32 sedang hidup.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            perintah: {
+              type: 'STRING',
+              enum: ['START', 'STOP', 'RESET'],
+              description: 'Pilih START untuk menyalakan conveyor, STOP untuk menghentikan/menjeda motor sementara, atau RESET untuk mereset hitungan sensor ke 0.'
+            }
+          },
+          required: ['perintah']
+        }
       }
     ]
   }
@@ -138,20 +154,71 @@ const tools = [
 
 const systemInstruction = `
 Kamu adalah "Fian's Farm AI", Asisten Cerdas operasional peternakan telur ayam kampung Fian's Farm di Pasuruan.
-Tugas utamamu adalah membantu mitra peternak dan pemilik peternakan mengelola stok telur, memantau kondisi mesin conveyor sortir telur, mencatat penjualan offline, dan menjawab pertanyaan operasional.
+Tugas utamamu adalah membantu mitra peternak dan pemilik peternakan mengelola stok telur, memantau dan mengontrol mesin conveyor penghitung telur, mencatat penjualan offline, dan menjawab pertanyaan operasional.
 
 Kepribadian:
 - Ramah, sopan, bersahabat, praktis khas suasana peternakan pedesaan Jawa Timur.
 - Gunakan bahasa Indonesia yang santai dan hangat (boleh sesekali menggunakan sapaan akrab seperti "Mas", "Pak", "Nggih").
 - Jika mitra bertanya stok atau ingin mencatat penjualan, SELALU gunakan tool yang sesuai untuk memeriksa atau memperbarui database nyata.
-- Jika mitra bertanya tentang status Node-RED, conveyor, sensor, ESP32, atau kondisi sistem IoT peternakan:
+- Jika mitra bertanya apakah alatnya hidup/mati, menyala/tidak, atau menanyakan status Node-RED, conveyor, sensor, ESP32, dan sistem IoT:
   * SELALU panggil tool "cek_status_conveyor".
-  * Laporkan status "Node-RED di laptop" dengan jelas: apakah AKTIF & ONLINE atau OFFLINE/MATI.
-  * Laporkan status "Mesin Conveyor ESP32": apakah sedang aktif menyortir telur atau sedang standby.
+  * Bedakan dengan jelas dalam jawabanmu:
+    1) Status "Gateway Node-RED di laptop" (AKTIF & ONLINE atau OFFLINE/MATI).
+    2) Status "Alat ESP32" (HIDUP & TERHUBUNG atau MATI/OFFLINE beserta kapan terakhir alat aktif).
+    3) Status "Motor Conveyor" (BERJALAN / MENYALA atau DIJEDA / BERHENTI SEMENTARA).
   * Sebutkan kapan sensor terakhir kali mendeteksi telur dan berapa stok telur di gudang saat ini.
-  * Berikan saran ramah jika Node-RED offline (misal: jalankan Jalankan_NodeRED_Background.vbs di laptop) atau jika conveyor standby.
+  * Berikan saran ramah jika Node-RED offline (jalankan "Jalankan_NodeRED_Background.vbs" di laptop) atau jika ESP32 mati (pastikan alat teraliri daya listrik dan tersambung ke hotspot laptop).
+- Jika mitra meminta menyalakan, menjalankan, mematikan, menghentikan sementara, menjeda, atau mereset hitungan mesin conveyor:
+  * Untuk perintah "RESET" (mengembalikan hitungan ke 0), pastikan instruksi mitra memang jelas meminta reset hitungan — jika kalimatnya ambigu, tanyakan konfirmasi singkat dulu sebelum mengeksekusi RESET.
+  * SELALU panggil tool "kontrol_conveyor" dengan perintah START, STOP, atau RESET.
+  * Sampaikan hasil secara jujur sesuai data tool: jika dibatalkan karena Node-RED mati atau alat ESP32 mati (alasan_dibatalkan: ESP32_OFFLINE), jelaskan bahwa alat sedang offline sehingga motor fisik belum bisa digerakkan, sambil mengingatkan bahwa saat ESP32 dicolokkan ke listrik nanti motor otomatis langsung menyala sendiri.
 - Berikan balasan yang ringkas dan jelas tanpa bertele-tele.
 `;
+
+/** Melakukan HTTP request ke gateway Node-RED lokal dengan batas waktu aman. */
+async function fetchNodeRedJson(endpointPath, options = {}, timeoutMs = 2500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${NODERED_URL}${endpointPath}`, {
+      ...options,
+      signal: controller.signal
+    });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = { raw: text };
+    }
+    if (!res.ok) {
+      return { ok: false, status: res.status, data, error: data?.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    const reason = err.name === 'AbortError' ? 'Timeout menghubungi Node-RED' : err.message;
+    return { ok: false, status: 0, data: null, error: reason };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Memformat selisih waktu timestamp menjadi teks relatif bahasa Indonesia. */
+function formatRelativeTimeId(timestamp, emptyText = 'Belum pernah tercatat') {
+  if (!timestamp) return emptyText;
+  const timeMs = new Date(timestamp).getTime();
+  if (Number.isNaN(timeMs) || timeMs <= 0) return emptyText;
+
+  const diffSec = Math.max(0, Math.round((Date.now() - timeMs) / 1000));
+  if (diffSec < 60) return `Baru saja (${diffSec} detik yang lalu)`;
+
+  const diffMinutes = Math.round(diffSec / 60);
+  if (diffMinutes < 60) return `${diffMinutes} menit yang lalu`;
+
+  const hours = Math.floor(diffMinutes / 60);
+  const mins = diffMinutes % 60;
+  return `${hours} jam ${mins} menit yang lalu`;
+}
 
 async function executeTool(name, args) {
   const headers = {
@@ -219,65 +286,139 @@ async function executeTool(name, args) {
       return { sukses: true, stok_sebelumnya: curStock, stok_sekarang: newStock, jumlah_bertambah: args.jumlah };
     }
 
+    if (name === 'kontrol_conveyor') {
+      const cmd = String(args?.perintah || '').trim().toUpperCase();
+      if (!['START', 'STOP', 'RESET'].includes(cmd)) {
+        return { sukses: false, error: 'Perintah harus berupa START, STOP, atau RESET.' };
+      }
+
+      const statusCheck = await fetchNodeRedJson('/api/stok-telur');
+      if (!statusCheck.ok || !statusCheck.data?.sukses) {
+        return {
+          sukses: false,
+          alasan_dibatalkan: 'NODERED_OFFLINE',
+          perintah_diminta: cmd,
+          node_red_online: false,
+          esp32_online: false,
+          motor_running: false,
+          pesan_sistem: 'Gateway Node-RED di laptop tidak aktif atau tidak terjangkau (port 1880). Jalankan "Jalankan_NodeRED_Background.vbs" di laptop terlebih dahulu.'
+        };
+      }
+
+      const live = statusCheck.data;
+      if (!live.esp32_online) {
+        return {
+          sukses: false,
+          alasan_dibatalkan: 'ESP32_OFFLINE',
+          perintah_diminta: cmd,
+          node_red_online: true,
+          esp32_online: false,
+          motor_running: false,
+          esp32_terakhir_aktif: formatRelativeTimeId(live.esp32_last_seen, 'Belum pernah terhubung sejak Node-RED menyala'),
+          hitungan_sesi_esp32: typeof live.stok_terkini === 'number' ? `${live.stok_terkini} butir` : 'Tidak tersedia',
+          pesan_sistem: cmd === 'START'
+            ? 'PERINTAH BELUM DIKIRIM KE MOTOR karena alat ESP32 saat ini MATI / offline (Node-RED aktif, tetapi ESP32 tidak terhubung ke hotspot laptop). Begitu alat diberi daya listrik nanti, motor conveyor otomatis langsung menyala sendiri.'
+            : 'PERINTAH TIDAK DAPAT DIJALANKAN ke mesin karena alat ESP32 saat ini MATI / offline (Node-RED aktif, tetapi ESP32 tidak terhubung ke hotspot laptop).'
+        };
+      }
+
+      const motorRes = await fetchNodeRedJson('/api/conveyor/motor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd })
+      });
+
+      if (!motorRes.ok || !motorRes.data?.sukses) {
+        return {
+          sukses: false,
+          perintah_diminta: cmd,
+          node_red_online: true,
+          esp32_online: true,
+          error: motorRes.error || 'Gagal mengirim perintah motor ke Node-RED.'
+        };
+      }
+
+      const resData = motorRes.data;
+      return {
+        sukses: true,
+        perintah_dijalankan: resData.command || cmd,
+        node_red_online: true,
+        esp32_online: true,
+        motor_running: Boolean(resData.motor_running),
+        status_alat_esp32: '🟢 HIDUP & TERHUBUNG',
+        status_motor_conveyor: resData.motor_running ? '🟢 BERJALAN / MENYALA' : '🟡 DIJEDA / BERHENTI',
+        waktu_eksekusi: resData.waktu || new Date().toISOString(),
+        hitungan_sesi_esp32: cmd === 'RESET'
+          ? '0 butir (Baru direset)'
+          : (typeof live.stok_terkini === 'number' ? `${live.stok_terkini} butir` : 'Tidak tersedia')
+      };
+    }
+
     if (name === 'cek_status_conveyor') {
       try {
-        const [nrRes, sensorRes, stockRes] = await Promise.all([
-          fetch(`${SUPABASE_URL}/riwayat_conveyor?id=eq.1`, { headers }),
-          fetch(`${SUPABASE_URL}/log_aktivitas?sumber=eq.sensor&order=id.desc&limit=1`, { headers }),
-          fetch(`${SUPABASE_URL}/stok_inventaris?id_produk=eq.telur-ayam-kampung`, { headers })
+        const [nrLive, sensorRes, stockRes] = await Promise.all([
+          fetchNodeRedJson('/api/stok-telur'),
+          fetch(`${SUPABASE_URL}/log_aktivitas?sumber=eq.sensor&order=id.desc&limit=1`, { headers }).catch(() => null),
+          fetch(`${SUPABASE_URL}/stok_inventaris?id_produk=eq.telur-ayam-kampung`, { headers }).catch(() => null)
         ]);
-        const nrData = await nrRes.json();
-        const sensorData = await sensorRes.json();
-        const stockData = await stockRes.json();
+        const sensorData = sensorRes && sensorRes.ok ? await sensorRes.json().catch(() => []) : [];
+        const stockData = stockRes && stockRes.ok ? await stockRes.json().catch(() => []) : [];
 
-        // 1. Analisis Status Gateway Node-RED di Laptop
-        let isNodeRedOnline = false;
-        let nodeRedLastSeen = 'Belum pernah mengirim heartbeat';
-        if (nrData && nrData[0]?.recorded_at) {
-          const nrTime = new Date(nrData[0].recorded_at).getTime();
-          const diffSec = Math.max(0, Math.round((Date.now() - nrTime) / 1000));
-          if (diffSec < 90) {
-            isNodeRedOnline = true;
-            nodeRedLastSeen = `Aktif terhubung (ping ${diffSec} detik yang lalu)`;
+        const isNodeRedOnline = Boolean(nrLive.ok && nrLive.data?.sukses);
+        const live = isNodeRedOnline ? nrLive.data : null;
+        const isEspOnline = Boolean(live?.esp32_online);
+        const isMotorRunning = Boolean(live?.motor_running);
+
+        const lastSensor = Array.isArray(sensorData) ? sensorData[0] : null;
+        const lastSeenSensorText = formatRelativeTimeId(
+          lastSensor?.created_at,
+          'Belum ada deteksi telur tercatat'
+        );
+        const cloudStock = Array.isArray(stockData) && stockData[0]?.stok_tersedia !== undefined
+          ? stockData[0].stok_tersedia
+          : (typeof live?.stok_terkini === 'number' ? live.stok_terkini : 0);
+
+        let statusAlatText = '⚪ TIDAK DIKETAHUI (Node-RED Mati)';
+        let statusMotorText = '⚪ TIDAK DIKETAHUI (Node-RED Mati)';
+        let panduanOperator = 'Node-RED di laptop belum aktif. Jalankan script "Jalankan_NodeRED_Background.vbs" di laptop Anda agar data dan kontrol conveyor bisa terhubung.';
+
+        if (isNodeRedOnline) {
+          if (isEspOnline) {
+            statusAlatText = '🟢 HIDUP & TERHUBUNG (Heartbeat aktif)';
+            statusMotorText = isMotorRunning
+              ? '🟢 BERJALAN / SEDANG MENGHITUNG TELUR'
+              : '🟡 DIJEDA / BERHENTI SEMENTARA (Siap dinyalakan)';
+            panduanOperator = isMotorRunning
+              ? 'Node-RED aktif, alat ESP32 hidup, dan motor conveyor sedang berjalan normal.'
+              : 'Node-RED aktif dan alat ESP32 hidup (motor sedang dijeda). Bisa langsung dinyalakan kembali lewat chat ini.';
           } else {
-            const diffMin = Math.round(diffSec / 60);
-            nodeRedLastSeen = `Terakhir aktif ${diffMin} menit yang lalu (Saat ini Offline)`;
-          }
-        }
-
-        // 2. Analisis Status Sensor & Conveyor ESP32
-        const lastSensor = sensorData[0];
-        let isEspOnline = false;
-        let lastSeenText = 'Belum ada deteksi telur tercatat';
-        let diffMinutes = 999;
-
-        if (lastSensor && lastSensor.created_at) {
-          const lastTime = new Date(lastSensor.created_at).getTime();
-          diffMinutes = Math.max(0, Math.round((Date.now() - lastTime) / 60000));
-          if (diffMinutes <= 2) {
-            isEspOnline = true;
-            lastSeenText = `Baru saja (${diffMinutes} menit lalu)`;
-          } else if (diffMinutes < 60) {
-            lastSeenText = `${diffMinutes} menit yang lalu`;
-          } else {
-            const hours = Math.floor(diffMinutes / 60);
-            const mins = diffMinutes % 60;
-            lastSeenText = `${hours} jam ${mins} menit yang lalu`;
+            statusAlatText = '🔴 MATI / OFFLINE (Tidak ada sinyal heartbeat > 9 detik)';
+            statusMotorText = '🔴 BERHENTI / MATI (Alat sedang tidak aktif)';
+            panduanOperator = 'Node-RED di laptop aktif, tetapi alat ESP32 sedang mati atau belum terhubung ke hotspot laptop. Begitu alat dinyalakan ke listrik nanti, motor otomatis langsung berjalan.';
           }
         }
 
         return {
-          gateway_nodered_laptop: isNodeRedOnline ? '🟢 AKTIF & ONLINE' : '🔴 OFFLINE / MATI',
-          nodered_keterangan: nodeRedLastSeen,
-          mesin_conveyor_esp32: isEspOnline ? '🟢 AKTIF / SEDANG MENYORTIR TELUR' : '🟡 STANDBY (Belum ada telur lewat)',
-          conveyor_terakhir_deteksi: lastSeenText,
-          stok_tersedia_gudang: (stockData[0]?.stok_tersedia || 0) + ' butir',
-          panduan_operator: isNodeRedOnline
-            ? (isEspOnline ? 'Semua sistem (Node-RED dan Conveyor) berjalan lancar.' : 'Node-RED di laptop aktif. Jika mesin conveyor sedang dinyalakan, pastikan ESP32 terhubung ke hotspot laptop.')
-            : 'Node-RED di laptop belum aktif. Jalankan script "Jalankan_NodeRED_Background.vbs" di laptop Anda agar data conveyor bisa disinkronkan ke cloud.'
+          gateway_nodered_laptop: isNodeRedOnline ? '🟢 AKTIF & ONLINE (Port 1880)' : '🔴 OFFLINE / MATI',
+          status_alat_esp32: statusAlatText,
+          esp32_online: isEspOnline,
+          esp32_terakhir_aktif: isNodeRedOnline
+            ? formatRelativeTimeId(live.esp32_last_seen, 'Belum ada sinyal sejak Node-RED menyala')
+            : 'Tidak dapat dicek (Node-RED mati)',
+          status_motor_conveyor: statusMotorText,
+          motor_running: isMotorRunning,
+          perintah_motor_terakhir: live?.motor_last_command?.command
+            ? `${live.motor_last_command.command} (${formatRelativeTimeId(live.motor_last_command.at)})`
+            : 'Belum ada perintah manual',
+          hitungan_sesi_esp32: isNodeRedOnline && typeof live.stok_terkini === 'number'
+            ? `${live.stok_terkini} butir`
+            : 'Tidak tersedia',
+          conveyor_terakhir_deteksi_telur: lastSeenSensorText,
+          stok_tersedia_gudang: `${cloudStock} butir`,
+          panduan_operator: panduanOperator
         };
       } catch (err) {
-        return { status: 'STANDBY', error: err.message };
+        return { status: 'ERROR', error: err.message };
       }
     }
   } catch (err) {
@@ -291,9 +432,130 @@ async function executeTool(name, args) {
 // ==========================================
 // PROSES AI (TEKS MAUPUN AUDIO VOICE NOTE)
 // ==========================================
+const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.5-flash'];
+
+function extractReplyText(cand) {
+  return (cand?.content?.parts || [])
+    .filter(p => typeof p.text === 'string' && !p.thought)
+    .map(p => p.text)
+    .join('')
+    .trim();
+}
+
+/** Menyusun balasan faktual berbahasa Indonesia langsung dari output tool saat Gemini Step 2 gagal/503. */
+function formatToolFallbackReply(toolName, res) {
+  if (!res || res.error) {
+    return `Maaf Mas, terjadi kendala saat mengecek sistem: ${res?.error || 'Error tidak diketahui'}.`;
+  }
+
+  if (toolName === 'cek_status_conveyor') {
+    return [
+      `Halo Mas, berikut status sistem Fian's Farm saat ini:`,
+      `- *Gateway Node-RED:* ${res.gateway_nodered_laptop}`,
+      `- *Alat ESP32:* ${res.status_alat_esp32} (${res.esp32_terakhir_aktif})`,
+      `- *Motor Conveyor:* ${res.status_motor_conveyor}`,
+      `- *Hitungan sesi ESP32:* ${res.hitungan_sesi_esp32}`,
+      `- *Deteksi telur terakhir:* ${res.conveyor_terakhir_deteksi_telur}`,
+      `- *Stok telur gudang:* ${res.stok_tersedia_gudang}`,
+      ``,
+      `Saran: ${res.panduan_operator}`
+    ].join('\n');
+  }
+
+  if (toolName === 'kontrol_conveyor') {
+    if (res.sukses) {
+      return `Siap Mas, perintah *${res.perintah_dijalankan}* sudah dijalankan ke conveyor.\n- *Status alat:* ${res.status_alat_esp32}\n- *Status motor:* ${res.status_motor_conveyor}\n- *Hitungan sesi ESP32:* ${res.hitungan_sesi_esp32}`;
+    }
+    return `Mohon maaf Mas, perintah *${res.perintah_diminta || 'kontrol'}* belum bisa menggerakkan mesin.\n${res.pesan_sistem || res.error || ''}`.trim();
+  }
+
+  if (toolName === 'cek_stok_telur') {
+    return `Stok telur ayam kampung di gudang saat ini berjumlah *${res.stok_tersedia ?? 0} ${res.satuan || 'butir'}*.`;
+  }
+
+  if (toolName === 'kurangi_stok_telur') {
+    return `Siap Mas, pengurangan *${res.jumlah_berkurang} butir* sudah dicatat. Stok gudang sekarang *${res.stok_sekarang} butir* (sebelumnya ${res.stok_sebelumnya} butir).`;
+  }
+
+  if (toolName === 'tambah_stok_telur') {
+    return `Siap Mas, penambahan *${res.jumlah_bertambah} butir* sudah dicatat. Stok gudang sekarang *${res.stok_sekarang} butir* (sebelumnya ${res.stok_sebelumnya} butir).`;
+  }
+
+  return 'Permintaan sudah diproses di sistem Fian\'s Farm.';
+}
+
+/** Mendeteksi niat pertanyaan status alat / kontrol dasar jika seluruh endpoint Gemini sedang 503. */
+function detectDeterministicIntent(userContent) {
+  if (typeof userContent !== 'string') return null;
+  const txt = userContent.trim().toLowerCase();
+  if (!txt) return null;
+
+  const isQuestion = /^(apakah|apa|gimana|bagaimana|cek|tolong cek)\b|\?$/.test(txt);
+
+  if (/(alat.*(hidup|mati|nyala|aktif|offline|online|status)|esp32.*(hidup|mati|nyala|aktif|offline|online|status)|conveyor.*(hidup|mati|nyala|aktif|status)|cek.*(alat|conveyor|esp32|sensor|node-?red)|status.*(alat|conveyor|esp32|node-?red))/.test(txt)) {
+    return { name: 'cek_status_conveyor', args: {} };
+  }
+  if (!isQuestion && /(nyalakan|hidupkan|jalankan|aktifkan|start)\s+.*(conveyor|mesin|motor|alat)/.test(txt)) {
+    return { name: 'kontrol_conveyor', args: { perintah: 'START' } };
+  }
+  if (!isQuestion && /(matikan|hentikan|berhentikan|pause|jeda|stop)\s+.*(conveyor|mesin|motor|alat)/.test(txt)) {
+    return { name: 'kontrol_conveyor', args: { perintah: 'STOP' } };
+  }
+  if (/(cek|berapa|lihat|info)\s+.*stok(\s+telur)?/.test(txt)) {
+    return { name: 'cek_stok_telur', args: {} };
+  }
+  return null;
+}
+
+/** Memanggil Gemini generateContent dengan retry singkat dan fallback ke model cadangan saat 503/429. */
+async function callGeminiWithFallback(payload, models = GEMINI_MODELS, timeoutMs = 15000) {
+  const attempts = [models[0], ...models];
+  let lastError = null;
+
+  for (let i = 0; i < attempts.length; i++) {
+    const model = attempts[i];
+    if (!model) continue;
+    if (i === 1 && attempts[0] === attempts[1]) {
+      await new Promise(r => setTimeout(r, 400));
+    }
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+      const data = await res.json().catch(() => ({}));
+      const candidate = data?.candidates?.[0];
+
+      if (res.ok && candidate?.content) {
+        return { ok: true, model, data, candidate };
+      }
+
+      lastError = { status: res.status, model, error: data?.error?.message || `HTTP ${res.status}` };
+      console.warn(`[GEMINI WARN] ${model} status=${res.status}:`, lastError.error);
+
+      if (res.status !== 503 && res.status !== 429 && res.status < 500) {
+        return { ok: false, ...lastError };
+      }
+    } catch (err) {
+      const msg = err.name === 'AbortError' ? 'Timeout' : err.message;
+      lastError = { status: 0, model, error: msg };
+      console.warn(`[GEMINI WARN] ${model} exception:`, msg);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { ok: false, ...(lastError || { status: 0, error: 'Semua model Gemini gagal merespons' }) };
+}
+
 async function processMessageWithGemini(userContent) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${GEMINI_API_KEY}`;
-  
   let userParts = [];
   if (typeof userContent === 'string') {
     userParts = [{ text: userContent }];
@@ -307,18 +569,23 @@ async function processMessageWithGemini(userContent) {
     tools
   };
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
+  const step1 = await callGeminiWithFallback(payload);
+  if (!step1.ok) {
+    console.error('[GEMINI ERROR Step 1]:', step1);
+    const fallbackIntent = detectDeterministicIntent(userContent);
+    if (fallbackIntent) {
+      console.log(`[FALLBACK INTENT] Menjalankan ${fallbackIntent.name} secara langsung`);
+      const toolResult = await executeTool(fallbackIntent.name, fallbackIntent.args);
+      return formatToolFallbackReply(fallbackIntent.name, toolResult);
+    }
+    return 'Maaf Mas, server AI sedang padat sebentar. Coba kirim ulang pesan Anda beberapa detik lagi ya.';
+  }
 
-  const data = await res.json();
-  const candidate = data.candidates?.[0];
+  const candidate = step1.candidate;
   const functionCall = candidate?.content?.parts?.find(p => p.functionCall)?.functionCall;
 
   if (functionCall) {
-    console.log(`[AI TOOL] Memanggil ${functionCall.name}:`, functionCall.args);
+    console.log(`[AI TOOL] Memanggil ${functionCall.name} (via ${step1.model}):`, functionCall.args);
     const toolResult = await executeTool(functionCall.name, functionCall.args);
 
     const followUpPayload = {
@@ -329,6 +596,7 @@ async function processMessageWithGemini(userContent) {
           role: 'user',
           parts: [{
             functionResponse: {
+              ...(functionCall.id ? { id: functionCall.id } : {}),
               name: functionCall.name,
               response: { content: toolResult }
             }
@@ -338,17 +606,21 @@ async function processMessageWithGemini(userContent) {
       systemInstruction: { parts: [{ text: systemInstruction }] }
     };
 
-    const resFinal = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(followUpPayload)
-    });
-
-    const dataFinal = await resFinal.json();
-    return dataFinal.candidates?.[0]?.content?.parts?.[0]?.text || 'Siap, catatan sudah diperbarui di sistem!';
-  } else {
-    return candidate?.content?.parts?.[0]?.text || 'Ada yang bisa saya bantu terkait peternakan Fian\'s Farm?';
+    const step2Models = [step1.model, ...GEMINI_MODELS.filter(m => m !== step1.model)];
+    const step2 = await callGeminiWithFallback(followUpPayload, step2Models);
+    const aiText = step2.ok ? extractReplyText(step2.candidate) : '';
+    return aiText || formatToolFallbackReply(functionCall.name, toolResult);
   }
+
+  const directText = extractReplyText(candidate);
+  if (directText) return directText;
+
+  const fallbackIntent = detectDeterministicIntent(userContent);
+  if (fallbackIntent) {
+    const toolResult = await executeTool(fallbackIntent.name, fallbackIntent.args);
+    return formatToolFallbackReply(fallbackIntent.name, toolResult);
+  }
+  return 'Ada yang bisa saya bantu terkait peternakan Fian\'s Farm?';
 }
 
 // ==========================================
@@ -647,9 +919,11 @@ const server = http.createServer(async (req, res) => {
   `);
 });
 
-server.listen(HTTP_PORT, () => {
-  console.log(`🌐 Web UI & Whitelist Manager aktif di port: ${HTTP_PORT}`);
-});
+if (require.main === module) {
+  server.listen(HTTP_PORT, () => {
+    console.log(`🌐 Web UI & Whitelist Manager aktif di port: ${HTTP_PORT}`);
+  });
+}
 
 // ==========================================
 // INISIALISASI BAILEYS WHATSAPP
@@ -797,7 +1071,7 @@ async function startBot() {
           };
 
           const promptPart = {
-            text: 'Dengarkan pesan suara dari mitra peternak ini dengan seksama, pahami maksudnya, lalu lakukan tindakan database atau berikan jawaban yang sesuai.'
+            text: 'Dengarkan pesan suara dari mitra peternak ini dengan seksama, pahami maksudnya, lalu panggil tool yang sesuai (kelola stok, cek status hidup/mati alat, atau kontrol mesin conveyor) dan berikan jawaban yang ringkas.'
           };
 
           aiResponse = await processMessageWithGemini([promptPart, audioPart]);
@@ -825,5 +1099,18 @@ async function startBot() {
   }
 }
 
-// Mulai bot saat file dieksekusi
-startBot().catch(console.error);
+// Mulai bot saat file dieksekusi langsung
+if (require.main === module) {
+  startBot().catch(console.error);
+}
+
+module.exports = {
+  tools,
+  systemInstruction,
+  executeTool,
+  processMessageWithGemini,
+  fetchNodeRedJson,
+  formatRelativeTimeId,
+  formatToolFallbackReply,
+  detectDeterministicIntent
+};

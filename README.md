@@ -1,10 +1,10 @@
 <div align="center">
 
-# 🥚 Fian's Farm — Smart IoT Egg Conveyor & AI Ecosystem
-### *End-to-End Smart Agriculture: Automated Optical Sorting, Real-Time Cloud Inventory, and Conversational AI Voice Assistant*
+# 🥚 EggSync (Fian's Farm) — Smart IoT Egg Conveyor & AI Ecosystem
+### *End-to-End Smart Agriculture: Automated Optical Egg Counting, Real-Time Cloud Inventory, Web Motor Control, and Conversational AI Assistant*
 
-[![Live Demo](https://img.shields.io/badge/Live_Storefront-fiansfarm.vercel.app-22c55e?style=for-the-badge&logo=vercel&logoColor=white)](https://fiansfarm.vercel.app)
-[![WhatsApp Bot](https://img.shields.io/badge/AI_Assistant-Railway_Cloud-0ea5e9?style=for-the-badge&logo=railway&logoColor=white)](https://fiansfarm-production.up.railway.app)
+[![Live Demo](https://img.shields.io/badge/Live_Storefront-eggsync.web.id-22c55e?style=for-the-badge&logo=vercel&logoColor=white)](https://www.eggsync.web.id)
+[![WhatsApp Bot](https://img.shields.io/badge/AI_Assistant-Local_WhatsApp_Bot-0ea5e9?style=for-the-badge&logo=whatsapp&logoColor=white)](#-4-menjalankan-whatsapp-ai-assistant)
 [![Hardware](https://img.shields.io/badge/Hardware-ESP32_|_L298N_|_FC--51_|_LCD_I2C-f59e0b?style=for-the-badge&logo=espressif&logoColor=white)](#-skema-rangkaian-elektronika--spesifikasi-hardware)
 [![Academic](https://img.shields.io/badge/Academic-Universitas_Negeri_Malang-b91c1c?style=for-the-badge)](#-kontributor--lisensi)
 
@@ -33,7 +33,7 @@
 ## 📖 Ringkasan Eksekutif & Latar Belakang
 
 Di peternakan ayam kampung tradisional seperti **Fian's Farm** (Pasuruan, Jawa Timur), pencatatan panen telur dan pengelolaan inventaris selama ini masih dilakukan secara manual menggunakan buku catatan fisik. Metode konvensional ini memiliki sejumlah kelemahan kritis:
-* ⚠️ **Kesalahan Penghitungan Manual:** Risiko telur terlewat atau dobel hitung saat proses sortir.
+* ⚠️ **Kesalahan Penghitungan Manual:** Risiko telur terlewat atau dobel hitung saat proses penghitungan panen.
 * ⚠️ **Telur Retak / Pecah Tidak Terlacak:** Kesulitan memantau susut stok antara telur di kandang dan stok siap jual.
 * ⚠️ **Asimetri Informasi Stok:** Konsumen e-commerce atau pembeli langsung di peternakan sering menerima informasi stok yang tidak akurat (*out-of-stock* mendadak).
 * ⚠️ **Beban Operasional Peternak:** Peternak harus membagi fokus antara pekerjaan fisik di kandang dengan melayani chat pemesanan pelanggan.
@@ -43,9 +43,10 @@ Proyek ini mengintegrasikan **teknologi mekatronika (IoT Conveyor)**, **Edge Com
 
 ```
 [ Sensor IR + Conveyor ] ➡️ (MQTT) ➡️ [ Node-RED Gateway ] ➡️ (REST API) ➡️ [ Supabase Cloud ]
-                                                                                   ↕️
-[ Pelanggan & Konsumen ] ⬅️ (Live Sync) ⬅️ [ Vercel E-Commerce ]                    ↕️
-[ Mitra Peternak / Owner] ⬅️ (Voice & Text) ⬅️ [ WhatsApp AI Bot (Gemini 3.5) ] ⬅️---
+                                             ↕️                                        ↕️
+[ Admin Dashboard ] ⬅️ (HTTP Control) ───────┼──▶ [ ESP32 Motor Start/Stop/Reset ]     ↕️
+[ Pelanggan Web   ] ⬅️ (Live Sync) ──────────┼─────────────────────────────────────────┘
+[ Mitra Peternak  ] ⬅️ (Voice Note & Teks) ──▶ [ WhatsApp AI Bot (Gemini 3.5) ] ◀──────┘
 ```
 
 ---
@@ -75,23 +76,25 @@ flowchart TD
 
     subgraph EDGE["💻 Lapisan Edge Gateway (Laptop Peternakan)"]
         ESP32 -->|"MQTT Pub (1883) 'fiansfarm/conveyor/count'"| BROKER["Aedes / Mosquitto Broker"]
-        BROKER --> NR["Node-RED IoT Engine"]
-        NR -->|"Background Daemon (VBS Service)"| SYNC["Payload Validator & Debounce"]
-        NR -->|"Heartbeat Ping (Tiap 30s)"| HB["Status Liveness Gateway"]
+        ESP32 -->|"MQTT Pub (3s) 'fiansfarm/conveyor/heartbeat'"| BROKER
+        BROKER --> NR["Node-RED IoT Engine (Port 1880)"]
+        NR -->|"Background Daemon (VBS Service)"| SYNC["Payload Validator & Akumulasi"]
+        NR -->|"MQTT Pub 'fiansfarm/conveyor/motor'"| ESP32
+        NR -->|"REST API /api/stok-telur & /api/conveyor/motor"| API_LOCAL["Local Gateway HTTP API"]
     end
 
     subgraph CLOUD["☁️ Lapisan Basis Data Cloud (Supabase PostgreSQL)"]
         SYNC -->|"PATCH /stok_inventaris"| DB1[("Tabel Stok Inventaris")]
         SYNC -->|"POST /log_aktivitas"| DB2[("Tabel Log Riwayat Sensor")]
-        HB -->|"PATCH /riwayat_conveyor"| DB3[("Tabel Status Mesin & Conveyor")]
     end
 
     subgraph APPS["📱 Lapisan Aplikasi & AI Pengguna"]
-        DB1 -->|"Vercel Edge API /api/stock"| WEB["Web E-Commerce (fiansfarm.vercel.app)"]
+        DB1 -->|"Vercel Edge API /api/stock"| WEB["Web EggSync & Admin (eggsync.web.id)"]
         DB2 -->|"Serverless Realtime CDC"| WEB
-        WA["Fian's Farm AI - WhatsApp Bot (Railway)"] -->|"Function Tools Query & Update"| DB1
+        API_LOCAL <-->|"Kontrol Motor & Status ESP32 Live"| WEB
+        WA["Fian's Farm AI - WhatsApp Bot Lokal (Port 3001)"] -->|"Function Tools Query & Update"| DB1
         WA -->|"Function Tools Query & Update"| DB2
-        WA -->|"Function Tools Query & Update"| DB3
+        WA <-->|"Start/Stop/Reset & Cek Alat Hidup/Mati"| API_LOCAL
         USER["Mitra Peternak / Owner"] <-->|"Chat Suara / Voice Note & Teks"| WA
         BUYER["Konsumen Publik"] <-->|"Belanja Telur D2C"| WEB
     end
@@ -107,19 +110,19 @@ Alur pemrosesan data, sinkronisasi otomatis ke cloud, kontrol motor dua arah, da
 
 <div align="center">
   <img src="docs/images/nodered_flow.png" alt="Node-RED Flow Diagram Sistem IoT Conveyor Telur Fian's Farm" width="950"/>
-  <p><em>Alur Pemrosesan Node-RED: Kontrol Motor MQTT &rarr; Broker Aedes (Port 1883) &rarr; Parsing &amp; Akumulasi Hitungan &rarr; Pipeline Sinkronisasi Supabase Cloud &rarr; Heartbeat Liveness Tiap 30 Detik.</em></p>
+  <p><em>Alur Pemrosesan Node-RED Terstruktur (1A–6C): Kontrol Motor Manual &amp; Web API &rarr; Broker Aedes (Port 1883) &rarr; Penghitungan Telur &amp; Cloud Sync Supabase &rarr; Monitor Heartbeat ESP32 &rarr; REST API Stok &amp; Status Motor.</em></p>
 </div>
 
 **Fungsi Setiap Jalur Node-RED:**
-1. **Kontrol Operasional Motor (`fiansfarm/conveyor/motor`):** Menerima trigger tombol dashboard atau perintah API untuk menjalankan conveyor (`START`), menghentikan conveyor (`STOP/PAUSE`), dan mereset hitungan (`RESET`).
-2. **Broker MQTT Aedes (Port 1883):** Berfungsi sebagai server MQTT lokal independen di laptop peternakan, bekerja 100% offline tanpa perlu koneksi internet luar.
-3. **Pipeline Ingesti & Sinkronisasi Telur:**
-   * Node `MQTT <- fiansfarm/conveyor/count` menerima JSON `{ count: X, delta: 1 }`.
-   * Node `Parse JSON` & `Akumulasi Hitungan Telur` memvalidasi integritas data dan mengisolasi noise sensor.
-   * Rantai HTTP Request otomatis: **GET Stok Terkini** &rarr; **Hitung Nilai Baru** &rarr; **PATCH Tabel Stok** &rarr; **POST Log Aktivitas Realtime**.
-4. **Heartbeat Liveness Monitor:**
-   * Menerima deteksi denyut nadi ESP32 (`fiansfarm/conveyor/heartbeat`).
-   * Mengirimkan update status liveness berkala setiap 30 detik ke tabel `riwayat_conveyor` sehingga sistem Cloud dan WhatsApp Bot mengetahui dengan presisi apakah Node-RED di laptop sedang aktif atau offline.
+1. **Kontrol Operasional Motor & Web API (`1A–1E`, `fiansfarm/conveyor/motor`):** Menerima trigger tombol Inject manual maupun permintaan HTTP `POST`/`GET /api/conveyor/motor` (dari Admin Dashboard `eggsync.web.id/admin` dan WhatsApp AI Bot) untuk menjalankan motor (`START`), menjeda motor (`STOP`), dan mereset hitungan sesi ke nol (`RESET`). Saat ESP32 pertama kali diberi daya listrik, motor tetap otomatis langsung berjalan (*auto-start on boot*).
+2. **Broker MQTT Aedes (`1E`, Port 1883):** Berfungsi sebagai server MQTT lokal independen di laptop peternakan, bekerja 100% offline tanpa bergantung pada broker internet luar.
+3. **Pipeline Ingesti & Sinkronisasi Telur (`2A–4C`, `fiansfarm/conveyor/count`):**
+   * Node `MQTT <- fiansfarm/conveyor/count` (dan simulator uji `2A`) menerima payload deteksi telur.
+   * Node `Parse JSON` & `Akumulasi Hitungan Telur` memvalidasi data sensor dan memperbarui hitungan sesi.
+   * Rantai HTTP Request otomatis: **GET Stok Terkini** &rarr; **Hitung Nilai Baru** &rarr; **PATCH Tabel Stok** &rarr; **POST Log Aktivitas Cloud**.
+4. **Monitor Heartbeat ESP32 & REST API Status (`5A–6C`):**
+   * Node `MQTT <- fiansfarm/conveyor/heartbeat` menerima sinyal *heartbeat* ESP32 setiap 3 detik (berisi status `alive`, `count`, dan `motor`). Jika tidak ada sinyal `> 9 detik`, sistem langsung menandai `esp32_online: false`.
+   * Node `GET /api/stok-telur` menyajikan status real-time `esp32_online`, `motor_running`, `motor_last_command`, dan `stok_terkini` untuk Admin Dashboard maupun asisten WhatsApp AI.
 
 ---
 
@@ -163,15 +166,16 @@ Seluruh jalur kelistrikan, pembagian daya (*power distribution*), dan isolasi te
 ### 1. 🤖 "Fian's Farm AI" — Asisten Suara WhatsApp Berbasis Google Gemini
 * **Multimodal Voice Assistant:** Peternak di kandang cukup mengirimkan **Pesan Suara (Voice Note WhatsApp)**, dan AI akan langsung memahami intonasi bahasa lokal Jawa Timur / Indonesia santai.
 * **Autonomous Function Calling:**
-  * `cek_stok_telur`: Mengecek stok terkini di gudang.
+  * `cek_stok_telur`: Mengecek stok terkini di gudang Supabase.
   * `kurangi_stok_telur`: Mencatat penjualan offline spontan (misal: tetangga beli langsung).
   * `tambah_stok_telur`: Menambah stok panen manual.
-  * `cek_status_conveyor`: Mendiagnosis apakah Node-RED di laptop sedang menyala, apakah conveyor standby, dan kapan telur terakhir lewat.
-* **Keamanan Whitelist Anti-Spam:** Hanya nomor penguji/pemilik resmi yang dijawab bot; pesan pribadi atau grup lain **100% diabaikan** demi privasi.
+  * `cek_status_conveyor`: Mendiagnosis kondisi real-time Gateway Node-RED di laptop (`1880`), status **alat ESP32 hidup atau mati** (`esp32_online` berbasis *heartbeat*), status putaran motor conveyor (`BERJALAN` / `DIJEDA`), deteksi telur terakhir, dan stok gudang.
+  * `kontrol_conveyor`: Menyalakan (`START`), menjeda/mematikan (`STOP`), atau mereset hitungan sesi (`RESET`) mesin conveyor penghitung telur langsung lewat chat teks maupun *Voice Note* (dilengkapi pengecekan kondisi ESP32 online/offline terlebih dahulu).
+* **Reliabilitas AI & Keamanan Whitelist:** Dilengkapi mekanisme *retry* dan fallback model cadangan saat terjadi lonjakan beban API Gemini (`503`/`429`), serta filter ketat sehingga hanya nomor penguji/pemilik di whitelist yang dijawab; pesan dari nomor lain **100% diabaikan**.
 
-### 2. ⚡ Sinkronisasi Stok Cloud Real-Time
+### 2. ⚡ Sinkronisasi Stok Cloud & Kontrol Web Real-Time
 * Setiap kali ada butir telur melintasi sensor optik, hitungan bertambah di memori ESP32, dikirim via MQTT, dan langsung memperbarui database Supabase PostgreSQL.
-* Antarmuka web e-commerce ([`fiansfarm.vercel.app`](https://fiansfarm.vercel.app)) memperbarui jumlah stok telur secara instan tanpa perlu memuat ulang (*refresh*) halaman manual.
+* Antarmuka web e-commerce & Admin Dashboard **EggSync** ([`eggsync.web.id`](https://www.eggsync.web.id)) memperbarui jumlah stok telur dan status motor conveyor secara real-time, lengkap dengan tombol **Start / Stop / Reset** motor dari `/admin`.
 
 ### 3. 🛡️ Node-RED Self-Healing Edge Gateway
 * Dikonfigurasi berjalan di latar belakang (*silent background service*) menggunakan VBScript Windows Startup.
@@ -243,13 +247,14 @@ npm run dev
 ```
 Buka browser di `http://localhost:5173`.
 
-### 4. Menjalankan WhatsApp AI Assistant
+### 4. Menjalankan WhatsApp AI Assistant (Lokal)
+Jalankan dari folder utama menggunakan script `Jalankan_WhatsApp_Bot.bat`, atau secara manual via terminal:
 ```bash
 cd whatsapp-bot
 npm install
 npm start
 ```
-Buka `http://localhost:3001` untuk memindai Kode QR WhatsApp atau mengakses whitelist nomor telepon.
+Buka `http://localhost:3001` untuk memindai Kode QR WhatsApp dan mengelola daftar whitelist nomor penguji. Pastikan Node-RED (`http://127.0.0.1:1880`) juga berjalan di laptop yang sama agar perintah kontrol motor (`START` / `STOP` / `RESET`) dan pengecekan status ESP32 dari WhatsApp AI aktif.
 
 ---
 
@@ -257,7 +262,7 @@ Buka `http://localhost:3001` untuk memindai Kode QR WhatsApp atau mengakses whit
 
 Untuk mencegah bot AI disalahgunakan atau menjawab pesan pribadi secara sembarangan:
 * **Whitelist Otomatis:** Hanya nomor HP terverifikasi yang tersimpan di [`whitelist.json`](whatsapp-bot/whitelist.json) yang dapat berinteraksi dengan AI.
-* **Manajemen UI Berbasis Web:** Pengelola peternakan dapat menambah/menghapus nomor penguji secara langsung melalui panel web di `https://fiansfarm-production.up.railway.app/`.
+* **Manajemen UI Berbasis Web:** Pengelola peternakan dapat menambah/menghapus nomor penguji secara langsung melalui panel kontrol lokal di `http://localhost:3001` saat bot berjalan.
 * **Proteksi Kredensial:** Seluruh token API pihak ketiga (Supabase Secret Key, Gemini API Key) dilindungi dengan enkripsi base64 fallback dan environment variables production.
 
 ---
